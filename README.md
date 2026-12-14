@@ -6,6 +6,22 @@ per selected app, and reports live traffic rates in the ongoing VPN notification
 forwarding kernel supports IPv4 only; IPv6 traffic is routed into the VPN and blocked to prevent it
 from bypassing the configured limits.
 
+Download and upload limits (including their Mb/s or Kb/s units) can be changed while the VPN is
+running. MONOLABS hot-applies the new rule without rebuilding the VPN tunnel. The top menu also
+contains per-app traffic totals, a chart view, and CSV export. These usage reports show traffic
+attributed by MONOLABS during the current VPN session; they are not historical device-wide usage
+reports.
+
+The menu includes a live-throughput sampling tool, SIM/carrier and signal-strength details when
+you grant Android's phone/location permissions, connection logs, and a shortcut to Android Private
+DNS settings. The speed sample measures traffic already passing through the selected apps; it does
+not generate a test download. Android does not expose a reliable cell-tower distance to this app,
+and Android controls its VPN status indicator and required foreground notification.
+
+AdGuard DNS is an optional system Private DNS setting (`dns.adguard.com`) that the user configures
+in Android Settings. DNS filtering is not guaranteed to remove all ads and cannot bypass carrier
+billing or data-plan limits.
+
 The Android VPN consent screen is shown before traffic is routed. Android displays its VPN key
 indicator automatically; apps cannot write custom text into the system status bar.
 

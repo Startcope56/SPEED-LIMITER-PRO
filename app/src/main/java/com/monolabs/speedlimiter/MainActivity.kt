@@ -2,6 +2,13 @@ package com.monolabs.speedlimiter
 
 import android.net.VpnService
 import android.os.Bundle
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.provider.Settings
+import android.telephony.TelephonyManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -28,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -40,7 +48,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,15 +65,20 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.alphynia.pakomo.core.model.EngineStage
 import com.alphynia.pakomo.core.model.InstalledApp
 import com.alphynia.pakomo.core.model.NetworkRule
 import com.alphynia.pakomo.core.model.TargetScope
 import com.alphynia.pakomo.data.InstalledAppCatalog
 import com.alphynia.pakomo.data.PakomoPreferences
+import com.alphynia.pakomo.forwarding.FlowLog
 import com.alphynia.pakomo.vpn.VpnServiceController
+import java.io.IOException
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private val Screen = Color(0xFF101010)
@@ -71,6 +86,16 @@ private val Card = Color(0xFF252525)
 private val Field = Color(0xFF303030)
 private val Cyan = Color(0xFF00C4D8)
 private val SecondaryText = Color(0xFFAAAAAA)
+
+private enum class MonoLabsPage {
+    HOME,
+    APP_USAGE,
+    USAGE_CHART,
+    SPEED_TEST,
+    CELLULAR_STATUS,
+    LOGS,
+    DNS_HELP,
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -101,20 +126,96 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
     val preferences = remember { PakomoPreferences(context) }
     val catalog = remember { InstalledAppCatalog(context) }
     val runtime by VpnServiceController.runtime.collectAsState()
+    val usageTotals by FlowLog.usage.collectAsState()
+    val appliedConfigId by VpnServiceController.appliedConfigId.collectAsState()
+    val failedConfigId by VpnServiceController.failedConfigId.collectAsState()
+    val scope = rememberCoroutineScope()
 
     var apps by remember { mutableStateOf(emptyList<InstalledApp>()) }
     var selectedPackages by remember {
         mutableStateOf(preferences.readSelectedPackages().toSet())
     }
     var query by remember { mutableStateOf("") }
-    var download by remember { mutableStateOf("5") }
-    var upload by remember { mutableStateOf("5") }
-    var downloadUnit by remember { mutableStateOf("Mb/s") }
-    var uploadUnit by remember { mutableStateOf("Mb/s") }
+    val limitPreferences = remember {
+        context.getSharedPreferences("monolabs_limits", android.content.Context.MODE_PRIVATE)
+    }
+    var download by remember { mutableStateOf(limitPreferences.getString("download", "5") ?: "5") }
+    var upload by remember { mutableStateOf(limitPreferences.getString("upload", "5") ?: "5") }
+    var downloadUnit by remember {
+        mutableStateOf(limitPreferences.getString("download_unit", "Mb/s") ?: "Mb/s")
+    }
+    var uploadUnit by remember {
+        mutableStateOf(limitPreferences.getString("upload_unit", "Mb/s") ?: "Mb/s")
+    }
     var error by remember { mutableStateOf<String?>(null) }
+    var page by remember { mutableStateOf(MonoLabsPage.HOME) }
+    var limitsDirty by remember { mutableStateOf(false) }
+    var pendingConfigId by remember { mutableStateOf<Long?>(null) }
+    var exportMessage by remember { mutableStateOf<String?>(null) }
+    val connectionLogs = remember { mutableStateListOf<String>() }
+    var networkStatus by remember { mutableStateOf(readNetworkStatus(context)) }
+    var speedTestRunning by remember { mutableStateOf(false) }
+    var speedTestProgress by remember { mutableStateOf(0) }
+    var speedTestResult by remember { mutableStateOf<String?>(null) }
+    var cellularStatus by remember { mutableStateOf(readCellularStatus(context)) }
+    var cellularError by remember { mutableStateOf<String?>(null) }
+    val hasCellularPermissions =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) ==
+            PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+    val cellularPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        if (results.values.all { it }) {
+            cellularError = null
+            cellularStatus = readCellularStatus(context)
+        } else {
+            cellularError = "Phone and location permissions are needed to read the SIM carrier and signal. MONOLABS does not store location."
+        }
+    }
 
     val running = runtime.stage == EngineStage.FORWARDING ||
         runtime.stage == EngineStage.STARTING
+    val appLabels = remember(apps) { apps.associate { it.packageName to it.label } }
+    val usageRows = remember(usageTotals, appLabels) { summarizeAppTraffic(usageTotals, appLabels) }
+    val usageTotalBytes = usageRows.sumOf(AppTrafficUsage::totalBytes)
+    val maxAppUsage = usageRows.maxOfOrNull(AppTrafficUsage::totalBytes) ?: 0L
+
+    fun addLog(message: String) {
+        val timestamp = java.text.SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+            .format(java.util.Date())
+        connectionLogs.add(0, "$timestamp  $message")
+        while (connectionLogs.size > 200) connectionLogs.removeAt(connectionLogs.lastIndex)
+    }
+
+    val csvExporter = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv"),
+    ) { uri ->
+        if (uri != null) {
+            val csv = usageCsv(usageRows)
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val output = context.contentResolver.openOutputStream(uri)
+                            ?: throw IOException("Could not open the selected file.")
+                        output.bufferedWriter().use { it.write(csv) }
+                    }
+                    exportMessage = "CSV saved."
+                } catch (failure: IOException) {
+                    exportMessage = "CSV export failed: ${failure.localizedMessage ?: "file unavailable"}"
+                } catch (failure: SecurityException) {
+                    exportMessage = "CSV export failed: permission to write the selected file was denied."
+                }
+            }
+        }
+    }
+
+    fun saveLimit(key: String, value: String) {
+        limitPreferences.edit().putString(key, value).apply()
+        limitsDirty = true
+        error = null
+    }
 
     LaunchedEffect(Unit) {
         val result = withContext(Dispatchers.IO) {
@@ -127,19 +228,71 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
         preferences.writeSelectedPackages(selectedPackages)
     }
 
+    LaunchedEffect(page, networkStatus) {
+        while (page == MonoLabsPage.LOGS || page == MonoLabsPage.CELLULAR_STATUS) {
+            val current = readNetworkStatus(context)
+            if (current != networkStatus) {
+                networkStatus = current
+                if (page == MonoLabsPage.LOGS) addLog("Network changed: $current")
+            }
+            if (page == MonoLabsPage.CELLULAR_STATUS && hasCellularPermissions) {
+                cellularStatus = readCellularStatus(context)
+            }
+            delay(3_000)
+        }
+    }
+
+    LaunchedEffect(runtime.stage, runtime.message) {
+        when (runtime.stage) {
+            EngineStage.STARTING -> addLog("Reconnecting. $networkStatus")
+            EngineStage.FORWARDING -> addLog("Successfully connected. $networkStatus")
+            EngineStage.ERROR -> addLog(
+                "Connection error: ${runtime.message ?: "Try again later. Refresh and retry."}",
+            )
+            EngineStage.STOPPED -> addLog("VPN disconnected.")
+        }
+    }
+
+    LaunchedEffect(speedTestRunning) {
+        if (!speedTestRunning) return@LaunchedEffect
+        if (runtime.stage != EngineStage.FORWARDING) {
+            speedTestResult = "Start the VPN first, then use a selected app during the 10-second measurement."
+            speedTestRunning = false
+            return@LaunchedEffect
+        }
+        var downloadSum = 0L
+        var uploadSum = 0L
+        repeat(10) { second ->
+            delay(1_000)
+            val stats = VpnServiceController.runtime.value.stats
+            downloadSum += stats.downloadBytesPerSecond
+            uploadSum += stats.uploadBytesPerSecond
+            speedTestProgress = second + 1
+        }
+        speedTestResult =
+            "Average observed tunnel traffic: ${formatBitsPerSecond(downloadSum / 10)} down, " +
+                "${formatBitsPerSecond(uploadSum / 10)} up."
+        speedTestRunning = false
+    }
+
     fun startVpn() {
         val downloadKbps = speedLimitKbps(download, downloadUnit)
         val uploadKbps = speedLimitKbps(upload, uploadUnit)
         if (selectedPackages.isEmpty()) {
             error = "Pumili muna ng kahit isang app."
+            addLog(error.orEmpty())
             return
         }
         if (downloadKbps == null || uploadKbps == null) {
             error = "Maglagay ng download at upload limit na higit sa zero."
+            addLog(error.orEmpty())
             return
         }
 
         error = null
+        limitsDirty = false
+        networkStatus = readNetworkStatus(context)
+        addLog("Connecting. $networkStatus")
         val rule = NetworkRule(
             id = "monolabs-user-limit",
             name = "MONOLABS",
@@ -158,6 +311,70 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
             domainsByPackage = emptyMap(),
             rule = rule,
         )
+        page = MonoLabsPage.LOGS
+    }
+
+    fun refreshConnection() {
+        networkStatus = readNetworkStatus(context)
+        when (runtime.stage) {
+            EngineStage.STARTING -> addLog("Already reconnecting. $networkStatus")
+            EngineStage.FORWARDING -> {
+                addLog("Refreshing connection. $networkStatus")
+                limitsDirty = true
+            }
+            EngineStage.ERROR, EngineStage.STOPPED -> {
+                addLog("Refreshing connection. $networkStatus")
+                val permissionIntent = VpnService.prepare(context)
+                if (permissionIntent == null) startVpn() else vpnConsent.launch(permissionIntent)
+            }
+        }
+    }
+
+    LaunchedEffect(runtime.stage, download, upload, downloadUnit, uploadUnit, limitsDirty) {
+        if (runtime.stage != EngineStage.FORWARDING || !limitsDirty) return@LaunchedEffect
+        delay(300)
+        val downloadKbps = speedLimitKbps(download, downloadUnit)
+        val uploadKbps = speedLimitKbps(upload, uploadUnit)
+        if (downloadKbps == null || uploadKbps == null) {
+            error = "Enter positive download and upload limits. The last valid limits remain active."
+            limitsDirty = false
+            return@LaunchedEffect
+        }
+        val rule = NetworkRule(
+            id = "monolabs-user-limit",
+            name = "MONOLABS",
+            latencyMs = 0,
+            jitterMs = 0,
+            packetLossPercent = 0,
+            downloadKbps = downloadKbps,
+            uploadKbps = uploadKbps,
+            isSystem = false,
+        )
+        pendingConfigId = VpnServiceController.update(
+            context = context,
+            scope = TargetScope.APPLICATIONS,
+            selectedPackages = selectedPackages.toList(),
+            targetDomains = emptyList(),
+            domainsByPackage = emptyMap(),
+            rule = rule,
+        )
+        limitsDirty = false
+    }
+
+    LaunchedEffect(appliedConfigId, failedConfigId, pendingConfigId) {
+        val pending = pendingConfigId ?: return@LaunchedEffect
+        when {
+            failedConfigId >= pending -> {
+                error = "Couldn't apply the updated limits. The previous limits are still active."
+                addLog("Refresh failed. Try again later.")
+                pendingConfigId = null
+            }
+            appliedConfigId >= pending -> {
+                error = null
+                addLog("Refresh successful. MONOLABS limits are active.")
+                pendingConfigId = null
+            }
+        }
     }
 
     val vpnConsent = rememberLauncherForActivityResult(
@@ -167,6 +384,7 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
             startVpn()
         } else {
             error = "Kailangan ang VPN permission para malimitahan ang traffic."
+            addLog("VPN permission was not granted.")
         }
     }
 
@@ -175,7 +393,7 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
             it.label.contains(query.trim(), ignoreCase = true)
         }
     }
-    val editingEnabled = !running
+    val speedEditingEnabled = runtime.stage != EngineStage.STARTING
 
     LazyColumn(
         modifier = Modifier
@@ -196,143 +414,229 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
                 running = runtime.stage == EngineStage.FORWARDING,
                 uploadRate = runtime.stats.uploadBytesPerSecond,
                 downloadRate = runtime.stats.downloadBytesPerSecond,
+                onPageChange = { page = it },
+                onExportCsv = { csvExporter.launch("monolabs-usage.csv") },
+                onRefresh = ::refreshConnection,
             )
         }
-        item {
-            SpeedLimits(
-                download = download,
-                upload = upload,
-                downloadUnit = downloadUnit,
-                uploadUnit = uploadUnit,
-                enabled = editingEnabled,
-                onDownloadChange = { download = it },
-                onUploadChange = { upload = it },
-                onDownloadUnitChange = { downloadUnit = it },
-                onUploadUnitChange = { uploadUnit = it },
-            )
-        }
-        item {
-            Text(
-                "Each selected app gets its own download and upload cap.",
-                color = SecondaryText,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-        }
-        item {
-            Text(
-                "IPv4 traffic is limited. IPv6 traffic is blocked to prevent an unmetered bypass.",
-                color = SecondaryText,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-        }
-        item {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                enabled = editingEnabled,
-                placeholder = { Text("Search installed apps", color = SecondaryText) },
-                shape = RoundedCornerShape(28.dp),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
-            )
-        }
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text("Selected Apps", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                Text("${selectedPackages.size} selected", color = SecondaryText, fontSize = 12.sp)
+        when (page) {
+            MonoLabsPage.HOME -> {
+            item {
+                SpeedLimits(
+                    download = download,
+                    upload = upload,
+                    downloadUnit = downloadUnit,
+                    uploadUnit = uploadUnit,
+                    enabled = speedEditingEnabled,
+                    onDownloadChange = {
+                        download = it
+                        saveLimit("download", it)
+                    },
+                    onUploadChange = {
+                        upload = it
+                        saveLimit("upload", it)
+                    },
+                    onDownloadUnitChange = {
+                        downloadUnit = it
+                        saveLimit("download_unit", it)
+                    },
+                    onUploadUnitChange = {
+                        uploadUnit = it
+                        saveLimit("upload_unit", it)
+                    },
+                )
             }
-        }
-        if (filteredApps.isEmpty()) {
             item {
                 Text(
-                    if (apps.isEmpty()) "Walang nakitang installed apps." else "Walang katugmang app.",
+                    if (runtime.stage == EngineStage.FORWARDING) {
+                        "Edit a limit while the VPN is running; the new cap applies without stopping."
+                    } else {
+                        "Each selected app gets its own download and upload cap."
+                    },
                     color = SecondaryText,
-                    modifier = Modifier.padding(12.dp),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }
-        } else {
-            items(filteredApps, key = InstalledApp::packageName) { app ->
-                AppRow(
-                    app = app,
-                    selected = app.packageName in selectedPackages,
-                    enabled = editingEnabled,
-                    download = download,
-                    downloadUnit = downloadUnit,
-                    upload = upload,
-                    uploadUnit = uploadUnit,
-                    onSelectedChange = { selected ->
-                        val updated = selectedPackages.toMutableSet().apply {
-                            if (selected) add(app.packageName) else remove(app.packageName)
-                        }
-                        selectedPackages = updated
-                        preferences.writeSelectedPackages(updated)
-                        apps = apps.map {
-                            if (it.packageName == app.packageName) it.copy(isSelected = selected) else it
-                        }
-                    },
-                )
-            }
-        }
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (error != null || runtime.stage == EngineStage.ERROR) {
-                    Text(
-                        error ?: runtime.message.orEmpty(),
-                        color = Color(0xFFFF7777),
-                        fontSize = 13.sp,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(58.dp)
-                        .clip(RoundedCornerShape(30.dp))
-                        .background(if (running) Color(0xFF383838) else Cyan)
-                        .clickable {
-                            if (running) {
-                                VpnServiceController.stop(context)
-                            } else {
-                                val permissionIntent = VpnService.prepare(context)
-                                if (permissionIntent == null) {
-                                    startVpn()
-                                } else {
-                                    vpnConsent.launch(permissionIntent)
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        when (runtime.stage) {
-                            EngineStage.STARTING -> "STARTING VPN"
-                            EngineStage.FORWARDING -> "STOP CONTROL"
-                            EngineStage.ERROR -> "RETRY CONTROL"
-                            EngineStage.STOPPED -> "START CONTROL"
-                        },
-                        color = if (running) Color.White else Color.Black,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.4.sp,
-                    )
-                }
+            item {
                 Text(
-                    when (runtime.stage) {
-                        EngineStage.FORWARDING ->
-                            "VPN active · live rate shown above and in the ongoing notification"
-                        EngineStage.STARTING -> "Connecting the local VPN tunnel…"
-                        EngineStage.ERROR -> "VPN stopped. Check the message above and try again."
-                        EngineStage.STOPPED -> "Your phone will show Android's VPN key indicator."
-                    },
+                    "IPv4 traffic is limited. IPv6 traffic is blocked to prevent an unmetered bypass.",
                     color = SecondaryText,
                     fontSize = 11.sp,
-                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+            item {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
                     modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    enabled = !running,
+                    placeholder = { Text("Search installed apps", color = SecondaryText) },
+                    shape = RoundedCornerShape(28.dp),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                )
+            }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Selected Apps", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text("${selectedPackages.size} selected", color = SecondaryText, fontSize = 12.sp)
+                }
+            }
+            if (filteredApps.isEmpty()) {
+                item {
+                    Text(
+                        if (apps.isEmpty()) "Walang nakitang installed apps." else "Walang katugmang app.",
+                        color = SecondaryText,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            } else {
+                items(filteredApps, key = InstalledApp::packageName) { app ->
+                    AppRow(
+                        app = app,
+                        selected = app.packageName in selectedPackages,
+                        enabled = !running,
+                        download = download,
+                        downloadUnit = downloadUnit,
+                        upload = upload,
+                        uploadUnit = uploadUnit,
+                        onSelectedChange = { selected ->
+                            val updated = selectedPackages.toMutableSet().apply {
+                                if (selected) add(app.packageName) else remove(app.packageName)
+                            }
+                            selectedPackages = updated
+                            preferences.writeSelectedPackages(updated)
+                            apps = apps.map {
+                                if (it.packageName == app.packageName) it.copy(isSelected = selected) else it
+                            }
+                        },
+                    )
+                }
+            }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (error != null || runtime.stage == EngineStage.ERROR) {
+                        Text(
+                            error ?: runtime.message.orEmpty(),
+                            color = Color(0xFFFF7777),
+                            fontSize = 13.sp,
+                        )
+                    }
+                    if (pendingConfigId != null) {
+                        Text("Applying updated limits…", color = Cyan, fontSize = 12.sp)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(58.dp)
+                            .clip(RoundedCornerShape(30.dp))
+                            .background(if (running) Color(0xFF383838) else Cyan)
+                            .clickable {
+                                if (running) {
+                                    VpnServiceController.stop(context)
+                                } else {
+                                    val permissionIntent = VpnService.prepare(context)
+                                    if (permissionIntent == null) {
+                                        startVpn()
+                                    } else {
+                                        vpnConsent.launch(permissionIntent)
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            when (runtime.stage) {
+                                EngineStage.STARTING -> "STARTING VPN"
+                                EngineStage.FORWARDING -> "STOP CONTROL"
+                                EngineStage.ERROR -> "RETRY CONTROL"
+                                EngineStage.STOPPED -> "START CONTROL"
+                            },
+                            color = if (running) Color.White else Color.Black,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.4.sp,
+                        )
+                    }
+                    Text(
+                        when (runtime.stage) {
+                            EngineStage.FORWARDING ->
+                                "VPN active · live rate shown above and in the ongoing notification"
+                            EngineStage.STARTING -> "Connecting the local VPN tunnel…"
+                            EngineStage.ERROR -> "VPN stopped. Check the message above and try again."
+                            EngineStage.STOPPED -> "Your phone will show Android's VPN key indicator."
+                        },
+                        color = SecondaryText,
+                        fontSize = 11.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (exportMessage != null) {
+                        Text(exportMessage.orEmpty(), color = SecondaryText, fontSize = 12.sp)
+                    }
+                }
+            }
+            }
+            MonoLabsPage.APP_USAGE, MonoLabsPage.USAGE_CHART -> item {
+                UsagePage(
+                    page = page,
+                    usageRows = usageRows,
+                    totalBytes = usageTotalBytes,
+                    maxAppBytes = maxAppUsage,
+                    exportMessage = exportMessage,
+                    appsByPackage = apps.associateBy(InstalledApp::packageName),
+                )
+            }
+            MonoLabsPage.SPEED_TEST -> item {
+                SpeedTestPage(
+                    running = runtime.stage == EngineStage.FORWARDING,
+                    measuring = speedTestRunning,
+                    progress = speedTestProgress,
+                    result = speedTestResult,
+                    onStart = {
+                        speedTestProgress = 0
+                        speedTestResult = null
+                        speedTestRunning = true
+                    },
+                )
+            }
+            MonoLabsPage.CELLULAR_STATUS -> item {
+                CellularStatusPage(
+                    status = cellularStatus,
+                    error = cellularError,
+                    permissionGranted = hasCellularPermissions,
+                    onRequestPermission = {
+                        cellularPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_PHONE_STATE,
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                            ),
+                        )
+                    },
+                )
+            }
+            MonoLabsPage.LOGS -> item {
+                ConnectionLogsPage(
+                    entries = connectionLogs,
+                    networkStatus = networkStatus,
+                    stage = runtime.stage,
+                    onRefresh = ::refreshConnection,
+                    onClear = {
+                        connectionLogs.clear()
+                    },
+                    onExit = { page = MonoLabsPage.HOME },
+                )
+            }
+            MonoLabsPage.DNS_HELP -> item {
+                DnsHelpPage(
+                    onOpenSettings = {
+                        context.startActivity(android.content.Intent(Settings.ACTION_PRIVATE_DNS_SETTINGS))
+                    },
                 )
             }
         }
@@ -345,7 +649,11 @@ private fun Header(
     running: Boolean,
     uploadRate: Long,
     downloadRate: Long,
+    onPageChange: (MonoLabsPage) -> Unit,
+    onExportCsv: () -> Unit,
+    onRefresh: () -> Unit,
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
             modifier = Modifier
@@ -374,6 +682,79 @@ private fun Header(
                 fontWeight = FontWeight.Bold,
             )
         }
+        Box {
+            IconButton(onClick = { menuExpanded = true }) {
+                Text("⋮", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text("MONOLABS Home") },
+                    onClick = {
+                        onPageChange(MonoLabsPage.HOME)
+                        menuExpanded = false
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("App Data Usage") },
+                    onClick = {
+                        onPageChange(MonoLabsPage.APP_USAGE)
+                        menuExpanded = false
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Usage Chart") },
+                    onClick = {
+                        onPageChange(MonoLabsPage.USAGE_CHART)
+                        menuExpanded = false
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Speed Test") },
+                    onClick = {
+                        onPageChange(MonoLabsPage.SPEED_TEST)
+                        menuExpanded = false
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Cellular Status") },
+                    onClick = {
+                        onPageChange(MonoLabsPage.CELLULAR_STATUS)
+                        menuExpanded = false
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Connection Logs") },
+                    onClick = {
+                        onPageChange(MonoLabsPage.LOGS)
+                        menuExpanded = false
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("DNS & Ad Filtering") },
+                    onClick = {
+                        onPageChange(MonoLabsPage.DNS_HELP)
+                        menuExpanded = false
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Export CSV") },
+                    onClick = {
+                        onExportCsv()
+                        menuExpanded = false
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Refresh Connection") },
+                    onClick = {
+                        onRefresh()
+                        menuExpanded = false
+                    },
+                )
+            }
+        }
     }
     Spacer(Modifier.height(14.dp))
     Row(
@@ -387,6 +768,460 @@ private fun Header(
     ) {
         CurrentRate("DOWNLOAD", downloadRate, Cyan)
         CurrentRate("UPLOAD", uploadRate, Color(0xFF59D6AA))
+    }
+}
+
+@Composable
+private fun SpeedTestPage(
+    running: Boolean,
+    measuring: Boolean,
+    progress: Int,
+    result: String?,
+    onStart: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text("LIVE SPEED TEST", color = Cyan, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "Measures real traffic currently passing through MONOLABS. It does not download test files or consume extra data. Open a selected app (for example Facebook Lite) during the 10-second sample.",
+            color = SecondaryText,
+            fontSize = 13.sp,
+        )
+        if (!running) {
+            Text("Start MONOLABS first. This is a live-throughput sample, not a carrier line-speed benchmark.", color = SecondaryText)
+        }
+        if (measuring) {
+            androidx.compose.material3.LinearProgressIndicator(
+                progress = { progress / 10f },
+                modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                color = Cyan,
+                trackColor = Field,
+            )
+            Text("Measuring… $progress / 10 seconds", color = Color.White)
+        }
+        if (result != null) {
+            Text(result, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .background(if (running && !measuring) Cyan else Field)
+                .clickable(enabled = running && !measuring, onClick = onStart)
+                .padding(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                if (measuring) "TEST RUNNING" else "MEASURE CURRENT TRAFFIC",
+                color = if (running && !measuring) Color.Black else SecondaryText,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CellularStatusPage(
+    status: CellularStatus,
+    error: String?,
+    permissionGranted: Boolean,
+    onRequestPermission: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text("CELLULAR STATUS", color = Cyan, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        Text("SIM/carrier and radio signal come from Android. Signal level can vary by device and network.", color = SecondaryText)
+        if (!permissionGranted) {
+            Text(
+                "Grant phone and location permission only if you want to view SIM name and cellular signal strength. MONOLABS does not save location.",
+                color = SecondaryText,
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Cyan)
+                    .clickable(onClick = onRequestPermission)
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("ALLOW SIGNAL ACCESS", color = Color.Black, fontWeight = FontWeight.Bold)
+            }
+        } else {
+            StatusLine("SIM / carrier", status.carrier)
+            StatusLine("Network", status.networkType)
+            StatusLine("Signal", status.signalDbm?.let { "$it dBm" } ?: "Unavailable")
+            StatusLine("Connection", status.connection)
+            Text(
+                "Android does not provide a reliable cell-tower distance in this app; no km estimate is shown.",
+                color = SecondaryText,
+                fontSize = 12.sp,
+            )
+            if (error != null) Text(error, color = Color(0xFFFF7777))
+        }
+    }
+}
+
+@Composable
+private fun ConnectionLogsPage(
+    entries: List<String>,
+    networkStatus: String,
+    stage: EngineStage,
+    onRefresh: () -> Unit,
+    onClear: () -> Unit,
+    onExit: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("CONNECTION LOGS", color = Cyan, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        Text(
+            when (stage) {
+                EngineStage.STARTING -> "Reconnecting · $networkStatus"
+                EngineStage.FORWARDING -> "Connected · $networkStatus"
+                EngineStage.ERROR -> "Try again later. Refresh the connection to retry."
+                EngineStage.STOPPED -> networkStatus
+            },
+            color = when (stage) {
+                EngineStage.FORWARDING -> Color(0xFF59D6AA)
+                EngineStage.ERROR -> Color(0xFFFF7777)
+                else -> SecondaryText
+            },
+        )
+        Text(
+            "Android controls the system VPN indicator; MONOLABS cannot hide it.",
+            color = SecondaryText,
+            fontSize = 11.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LogActionButton("REFRESH", onRefresh, Modifier.weight(1f))
+            LogActionButton("CLEAR", onClear, Modifier.weight(1f))
+            LogActionButton("EXIT", onExit, Modifier.weight(1f))
+        }
+        if (entries.isEmpty()) {
+            Text("No connection events yet.", color = SecondaryText, modifier = Modifier.padding(vertical = 12.dp))
+        } else {
+            entries.forEach { entry ->
+                Text(
+                    entry,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Card)
+                        .padding(12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogActionButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Field)
+            .clickable(onClick = onClick)
+            .padding(vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun DnsHelpPage(onOpenSettings: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text("DNS & AD FILTERING", color = Cyan, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "To try AdGuard DNS, open Android Private DNS settings and enter dns.adguard.com. MONOLABS does not change this system setting itself.",
+            color = Color.White,
+            fontSize = 14.sp,
+        )
+        Text(
+            "DNS filtering may block some ads or trackers, but it does not block every ad. It may affect app connectivity and does not provide free data or bypass carrier billing/zero-rating rules.",
+            color = SecondaryText,
+            fontSize = 12.sp,
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(Cyan)
+                .clickable(onClick = onOpenSettings)
+                .padding(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("OPEN ANDROID PRIVATE DNS SETTINGS", color = Color.Black, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun StatusLine(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Card)
+            .padding(14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, color = SecondaryText)
+        Text(value, color = Color.White, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun UsagePage(
+        page: MonoLabsPage,
+        usageRows: List<AppTrafficUsage>,
+        totalBytes: Long,
+        maxAppBytes: Long,
+        exportMessage: String?,
+        appsByPackage: Map<String, InstalledApp>,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                if (page == MonoLabsPage.USAGE_CHART) "APP TRAFFIC · CHART" else "APP DATA USAGE",
+                color = Cyan,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Card)
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column {
+                    Text("RECORDED SESSION", color = SecondaryText, fontSize = 10.sp, letterSpacing = 1.sp)
+                    Text(formatBytes(totalBytes), color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text("APPS", color = SecondaryText, fontSize = 10.sp, letterSpacing = 1.sp)
+                    Text("${usageRows.size}", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            Text(
+                "Counts app-attributed traffic recorded by MONOLABS since this VPN session started. It does not include earlier phone-wide usage.",
+                color = SecondaryText,
+                fontSize = 11.sp,
+            )
+            if (usageRows.isEmpty()) {
+                Text(
+                    "No attributed app traffic yet. Start the VPN and use a selected app.",
+                    color = SecondaryText,
+                    modifier = Modifier.padding(vertical = 18.dp),
+                )
+            } else {
+                usageRows.forEachIndexed { index, usage ->
+                    UsageAppRow(
+                        usage = usage,
+                        app = appsByPackage[usage.packageName],
+                        maxAppBytes = maxAppBytes,
+                        chartMode = page == MonoLabsPage.USAGE_CHART,
+                        color = usagePalette[index % usagePalette.size],
+                    )
+                }
+            }
+            if (exportMessage != null) {
+                Text(exportMessage, color = SecondaryText, fontSize = 12.sp)
+            }
+        }
+    }
+
+@Composable
+private fun UsageAppRow(
+        usage: AppTrafficUsage,
+        app: InstalledApp?,
+        maxAppBytes: Long,
+        chartMode: Boolean,
+        color: Color,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(Card)
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!chartMode) {
+                if (app?.icon != null) {
+                    Image(
+                        bitmap = app.icon.asImageBitmap(),
+                        contentDescription = null,
+                        modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)),
+                        contentScale = ContentScale.Crop,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(Field),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(usage.appLabel.take(1).uppercase(), color = Cyan, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(
+                    usage.appLabel,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+                if (chartMode) {
+                    androidx.compose.material3.LinearProgressIndicator(
+                        progress = {
+                            if (maxAppBytes == 0L) 0f else (usage.totalBytes.toFloat() / maxAppBytes).coerceIn(0f, 1f)
+                        },
+                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                        color = color,
+                        trackColor = Field,
+                    )
+                    Text(
+                        "Total ${formatBytes(usage.totalBytes)}",
+                        color = color,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                } else {
+                    Text(
+                        "↓ ${formatBytes(usage.downloadBytes)}   ↑ ${formatBytes(usage.uploadBytes)}",
+                        color = Cyan,
+                        fontSize = 12.sp,
+                    )
+                    androidx.compose.material3.LinearProgressIndicator(
+                        progress = {
+                            if (maxAppBytes == 0L) 0f else (usage.totalBytes.toFloat() / maxAppBytes).coerceIn(0f, 1f)
+                        },
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                        color = color,
+                        trackColor = Field,
+                    )
+                }
+            }
+            if (!chartMode) {
+                Spacer(Modifier.width(10.dp))
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(formatBytes(usage.downloadBytes), color = Cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(formatBytes(usage.uploadBytes), color = Color(0xFF59D6AA), fontSize = 12.sp)
+                }
+            }
+        }
+    }
+
+private val usagePalette = listOf(
+    Color(0xFF22C978),
+    Color(0xFFF2C811),
+    Color(0xFFE64E43),
+    Color(0xFF3298D4),
+    Color(0xFF496A9C),
+    Color(0xFF8A9B70),
+    Color(0xFFCE967C),
+    Color(0xFFBA7E82),
+)
+
+private data class CellularStatus(
+    val carrier: String,
+    val networkType: String,
+    val signalDbm: Int?,
+    val connection: String,
+    val error: String? = null,
+)
+
+private fun readNetworkStatus(context: Context): String {
+    val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    val activeTransports = connectivity.allNetworks
+        .mapNotNull(connectivity::getNetworkCapabilities)
+        .filter { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) }
+        .flatMap { capabilities ->
+            buildList {
+                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("Mobile data active")
+                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("Wi-Fi active")
+            }
+        }
+        .distinct()
+    return activeTransports.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        ?: "No active Wi-Fi/mobile data network"
+}
+
+private fun readCellularStatus(context: Context): CellularStatus {
+    val permissionGranted =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) ==
+            PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+    if (!permissionGranted) {
+        return CellularStatus(
+            carrier = "Permission required",
+            networkType = "Unavailable",
+            signalDbm = null,
+            connection = readNetworkStatus(context),
+        )
+    }
+
+    return try {
+        val telephony = context.getSystemService(TelephonyManager::class.java)
+        val signal = telephony.allCellInfo
+            ?.mapNotNull { cell -> cell.cellSignalStrength.dbm.takeIf { it != Int.MAX_VALUE } }
+            ?.maxOrNull()
+        val carrier = telephony.simOperatorName
+            .ifBlank { telephony.networkOperatorName.orEmpty() }
+            .ifBlank { "SIM name unavailable" }
+        val networkType = TelephonyManager.getNetworkTypeName(telephony.dataNetworkType)
+            .takeIf { it.isNotBlank() }
+            ?: "Unknown"
+        CellularStatus(
+            carrier = carrier,
+            networkType = networkType,
+            signalDbm = signal,
+            connection = readNetworkStatus(context),
+        )
+    } catch (failure: SecurityException) {
+        CellularStatus(
+            carrier = "Unavailable",
+            networkType = "Unavailable",
+            signalDbm = null,
+            connection = readNetworkStatus(context),
+            error = "Android denied SIM or signal access. Check app permissions and try again.",
+        )
+    }
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
+    bytes >= 1_000_000L -> String.format(Locale.US, "%.2f MB", bytes / 1_000_000.0)
+    bytes >= 1_000L -> String.format(Locale.US, "%.2f KB", bytes / 1_000.0)
+    else -> "$bytes B"
+}
+
+private fun usageCsv(rows: List<AppTrafficUsage>): String = buildString {
+    appendLine("App,Package,Download bytes,Upload bytes,Total bytes")
+    rows.forEach { row ->
+        val escapedLabel = row.appLabel.replace("\"", "\"\"")
+        val escapedPackage = row.packageName.replace("\"", "\"\"")
+        appendLine(
+            "\"$escapedLabel\",\"$escapedPackage\",${row.downloadBytes},${row.uploadBytes},${row.totalBytes}",
+        )
     }
 }
 

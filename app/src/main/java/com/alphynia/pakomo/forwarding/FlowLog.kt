@@ -103,6 +103,12 @@ class FlowHandle internal constructor(
     }
 }
 
+data class FlowUsageTotal(
+    val packageName: String,
+    val uploadBytes: Long,
+    val downloadBytes: Long,
+)
+
 /**
  * Records connections passing through the relay so the diagnostics「流量」page can list and filter
  * them. A bounded ring keeps the newest [MAX_ENTRIES]; the UI reads [flows]. Snapshots are emitted on
@@ -118,6 +124,10 @@ object FlowLog {
 
     private val _flows = MutableStateFlow<List<FlowRecord>>(emptyList())
     val flows: StateFlow<List<FlowRecord>> = _flows.asStateFlow()
+    private val _usage = MutableStateFlow<List<FlowUsageTotal>>(emptyList())
+    val usage: StateFlow<List<FlowUsageTotal>> = _usage.asStateFlow()
+    private val accountedByFlow = HashMap<Long, Pair<Long, Long>>()
+    private val totalsByPackage = LinkedHashMap<String, LongArray>()
 
     fun open(
         protocol: String,
@@ -141,20 +151,48 @@ object FlowLog {
         )
         synchronized(lock) {
             entries.addLast(handle)
-            while (entries.size > MAX_ENTRIES) entries.removeFirst()
+            while (entries.size > MAX_ENTRIES) {
+                val removed = entries.removeFirst()
+                recordUsageDelta(removed)
+                accountedByFlow.remove(removed.id)
+            }
         }
         return handle
     }
 
     /** Re-emit a snapshot (newest first) so active flows' live byte counts refresh. */
-    fun pulse() = emit()
+    fun pulse() {
+        synchronized(lock) {
+            entries.forEach(::recordUsageDelta)
+            _usage.value = totalsByPackage.map { (packageName, totals) ->
+                FlowUsageTotal(packageName, totals[0], totals[1])
+            }
+        }
+        emit()
+    }
 
     fun clear() {
         synchronized(lock) {
             entries.clear()
+            accountedByFlow.clear()
+            totalsByPackage.clear()
+            _usage.value = emptyList()
             nextId.set(1)
         }
         emit()
+    }
+
+    private fun recordUsageDelta(flow: FlowHandle) {
+        val upload = flow.up.get().coerceAtLeast(0L)
+        val download = flow.down.get().coerceAtLeast(0L)
+        val previous = accountedByFlow.put(flow.id, upload to download)
+        val uploadDelta = (upload - (previous?.first ?: 0L)).coerceAtLeast(0L)
+        val downloadDelta = (download - (previous?.second ?: 0L)).coerceAtLeast(0L)
+        if (flow.pkg.isNotBlank() && (uploadDelta > 0L || downloadDelta > 0L)) {
+            val totals = totalsByPackage.getOrPut(flow.pkg) { longArrayOf(0L, 0L) }
+            totals[0] += uploadDelta
+            totals[1] += downloadDelta
+        }
     }
 
     private fun emit() {
