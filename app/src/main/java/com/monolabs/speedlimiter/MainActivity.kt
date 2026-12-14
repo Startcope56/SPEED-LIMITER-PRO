@@ -163,7 +163,7 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
     val vpnConsent = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        if (result.resultCode == ComponentActivity.RESULT_OK) {
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
             startVpn()
         } else {
             error = "Kailangan ang VPN permission para malimitahan ang traffic."
