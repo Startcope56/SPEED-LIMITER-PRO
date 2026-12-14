@@ -314,22 +314,6 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
         page = MonoLabsPage.LOGS
     }
 
-    fun refreshConnection() {
-        networkStatus = readNetworkStatus(context)
-        when (runtime.stage) {
-            EngineStage.STARTING -> addLog("Already reconnecting. $networkStatus")
-            EngineStage.FORWARDING -> {
-                addLog("Refreshing connection. $networkStatus")
-                limitsDirty = true
-            }
-            EngineStage.ERROR, EngineStage.STOPPED -> {
-                addLog("Refreshing connection. $networkStatus")
-                val permissionIntent = VpnService.prepare(context)
-                if (permissionIntent == null) startVpn() else vpnConsent.launch(permissionIntent)
-            }
-        }
-    }
-
     LaunchedEffect(runtime.stage, download, upload, downloadUnit, uploadUnit, limitsDirty) {
         if (runtime.stage != EngineStage.FORWARDING || !limitsDirty) return@LaunchedEffect
         delay(300)
@@ -385,6 +369,22 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
         } else {
             error = "Kailangan ang VPN permission para malimitahan ang traffic."
             addLog("VPN permission was not granted.")
+        }
+    }
+
+    fun refreshConnection() {
+        networkStatus = readNetworkStatus(context)
+        when (runtime.stage) {
+            EngineStage.STARTING -> addLog("Already reconnecting. $networkStatus")
+            EngineStage.FORWARDING -> {
+                addLog("Refreshing connection. $networkStatus")
+                limitsDirty = true
+            }
+            EngineStage.ERROR, EngineStage.STOPPED -> {
+                addLog("Refreshing connection. $networkStatus")
+                val permissionIntent = VpnService.prepare(context)
+                if (permissionIntent == null) startVpn() else vpnConsent.launch(permissionIntent)
+            }
         }
     }
 
@@ -635,7 +635,12 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
             MonoLabsPage.DNS_HELP -> item {
                 DnsHelpPage(
                     onOpenSettings = {
-                        context.startActivity(android.content.Intent(Settings.ACTION_PRIVATE_DNS_SETTINGS))
+                        val privateDnsSettings = android.content.Intent("android.settings.PRIVATE_DNS_SETTINGS")
+                        if (privateDnsSettings.resolveActivity(context.packageManager) != null) {
+                            context.startActivity(privateDnsSettings)
+                        } else {
+                            context.startActivity(android.content.Intent(Settings.ACTION_SETTINGS))
+                        }
                     },
                 )
             }
@@ -1187,9 +1192,20 @@ private fun readCellularStatus(context: Context): CellularStatus {
         val carrier = telephony.simOperatorName
             .ifBlank { telephony.networkOperatorName.orEmpty() }
             .ifBlank { "SIM name unavailable" }
-        val networkType = TelephonyManager.getNetworkTypeName(telephony.dataNetworkType)
-            .takeIf { it.isNotBlank() }
-            ?: "Unknown"
+        val networkType = when (telephony.dataNetworkType) {
+            TelephonyManager.NETWORK_TYPE_NR -> "5G NR"
+            TelephonyManager.NETWORK_TYPE_LTE -> "4G LTE"
+            TelephonyManager.NETWORK_TYPE_HSPAP,
+            TelephonyManager.NETWORK_TYPE_HSPA,
+            TelephonyManager.NETWORK_TYPE_HSDPA,
+            TelephonyManager.NETWORK_TYPE_HSUPA,
+            TelephonyManager.NETWORK_TYPE_UMTS -> "3G"
+            TelephonyManager.NETWORK_TYPE_GPRS,
+            TelephonyManager.NETWORK_TYPE_EDGE,
+            TelephonyManager.NETWORK_TYPE_GSM -> "2G"
+            TelephonyManager.NETWORK_TYPE_UNKNOWN -> "Unknown"
+            else -> "Mobile network"
+        }
         CellularStatus(
             carrier = carrier,
             networkType = networkType,
