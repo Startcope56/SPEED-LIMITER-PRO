@@ -1,9 +1,12 @@
 package com.monolabs.speedlimiter
 
+import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.Canvas
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,18 +21,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,32 +45,50 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.verticalScroll
+import com.alphynia.pakomo.core.model.EngineStage
+import com.alphynia.pakomo.core.model.InstalledApp
+import com.alphynia.pakomo.core.model.NetworkRule
+import com.alphynia.pakomo.core.model.TargetScope
+import com.alphynia.pakomo.data.InstalledAppCatalog
+import com.alphynia.pakomo.data.PakomoPreferences
+import com.alphynia.pakomo.vpn.VpnServiceController
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
-private val Background = Color(0xFF080D14)
-private val Panel = Color(0xFF101923)
-private val Muted = Color(0xFF8795A5)
-private val Mint = Color(0xFF00E0B8)
-private val Blue = Color(0xFF65A8FF)
+private val Screen = Color(0xFF101010)
+private val Card = Color(0xFF252525)
+private val Field = Color(0xFF303030)
+private val Cyan = Color(0xFF00C4D8)
+private val SecondaryText = Color(0xFFAAAAAA)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = android.graphics.Color.rgb(8, 13, 20)
-        window.navigationBarColor = android.graphics.Color.rgb(8, 13, 20)
+        window.statusBarColor = android.graphics.Color.rgb(16, 16, 16)
+        window.navigationBarColor = android.graphics.Color.BLACK
         setContent {
-            MaterialTheme {
-                Surface(color = Background) {
-                    MonoLabsScreen()
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Cyan,
+                    onPrimary = Color.Black,
+                    background = Screen,
+                    surface = Card,
+                    onSurface = Color.White,
+                )
+            ) {
+                Surface(color = Screen) {
+                    MonoLabsScreen(this)
                 }
             }
         }
@@ -70,291 +96,429 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun MonoLabsScreen() {
-    var download by remember { mutableStateOf("10") }
-    var upload by remember { mutableStateOf("2") }
+private fun MonoLabsScreen(activity: ComponentActivity) {
+    val context = LocalContext.current
+    val preferences = remember { PakomoPreferences(context) }
+    val catalog = remember { InstalledAppCatalog(context) }
+    val runtime by VpnServiceController.runtime.collectAsState()
+
+    var apps by remember { mutableStateOf(emptyList<InstalledApp>()) }
+    var selectedPackages by remember {
+        mutableStateOf(preferences.readSelectedPackages().toSet())
+    }
+    var query by remember { mutableStateOf("") }
+    var download by remember { mutableStateOf("5") }
+    var upload by remember { mutableStateOf("5") }
     var downloadUnit by remember { mutableStateOf("Mb/s") }
     var uploadUnit by remember { mutableStateOf("Mb/s") }
-    var isDemoRunning by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    Column(
+    val running = runtime.stage == EngineStage.FORWARDING ||
+        runtime.stage == EngineStage.STARTING
+
+    LaunchedEffect(Unit) {
+        val result = withContext(Dispatchers.IO) {
+            catalog.load(selectedPackages, emptyMap())
+        }
+        apps = result.apps
+        selectedPackages = result.apps
+            .filter(InstalledApp::isSelected)
+            .mapTo(linkedSetOf(), InstalledApp::packageName)
+        preferences.writeSelectedPackages(selectedPackages)
+    }
+
+    fun startVpn() {
+        val downloadKbps = speedLimitKbps(download, downloadUnit)
+        val uploadKbps = speedLimitKbps(upload, uploadUnit)
+        if (selectedPackages.isEmpty()) {
+            error = "Pumili muna ng kahit isang app."
+            return
+        }
+        if (downloadKbps == null || uploadKbps == null) {
+            error = "Maglagay ng download at upload limit na higit sa zero."
+            return
+        }
+
+        error = null
+        val rule = NetworkRule(
+            id = "monolabs-user-limit",
+            name = "MONOLABS",
+            latencyMs = 0,
+            jitterMs = 0,
+            packetLossPercent = 0,
+            downloadKbps = downloadKbps,
+            uploadKbps = uploadKbps,
+            isSystem = false,
+        )
+        VpnServiceController.start(
+            context = context,
+            scope = TargetScope.APPLICATIONS,
+            selectedPackages = selectedPackages.toList(),
+            targetDomains = emptyList(),
+            domainsByPackage = emptyMap(),
+            rule = rule,
+        )
+    }
+
+    val vpnConsent = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == ComponentActivity.RESULT_OK) {
+            startVpn()
+        } else {
+            error = "Kailangan ang VPN permission para malimitahan ang traffic."
+        }
+    }
+
+    val filteredApps = remember(apps, query) {
+        if (query.isBlank()) apps else apps.filter {
+            it.label.contains(query.trim(), ignoreCase = true)
+        }
+    }
+    val editingEnabled = !running
+
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(Color(0xFF0C1721), Background, Background)
+                    listOf(Color(0xFF15191C), Screen, Screen)
                 )
-            )
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 22.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)
+            ),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+            horizontal = 20.dp,
+            vertical = 16.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Header()
-        HeroPanel()
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Header(
+                running = runtime.stage == EngineStage.FORWARDING,
+                uploadRate = runtime.stats.uploadBytesPerSecond,
+                downloadRate = runtime.stats.downloadBytesPerSecond,
+            )
+        }
+        item {
+            SpeedLimits(
+                download = download,
+                upload = upload,
+                downloadUnit = downloadUnit,
+                uploadUnit = uploadUnit,
+                enabled = editingEnabled,
+                onDownloadChange = { download = it },
+                onUploadChange = { upload = it },
+                onDownloadUnitChange = { downloadUnit = it },
+                onUploadUnitChange = { uploadUnit = it },
+            )
+        }
+        item {
             Text(
-                "BANDWIDTH LIMITS",
-                color = Muted,
+                "Each selected app gets its own download and upload cap.",
+                color = SecondaryText,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+        item {
+            Text(
+                "IPv4 traffic is limited. IPv6 traffic is blocked to prevent an unmetered bypass.",
+                color = SecondaryText,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.8.sp
-            )
-            SpeedInput(
-                title = "Download limit",
-                subtitle = "Maximum incoming speed",
-                value = download,
-                unit = downloadUnit,
-                accent = Blue,
-                onValueChange = { download = it.filter { char -> char.isDigit() || char == '.' } },
-                onUnitChange = { downloadUnit = it }
-            )
-            SpeedInput(
-                title = "Upload limit",
-                subtitle = "Maximum outgoing speed",
-                value = upload,
-                unit = uploadUnit,
-                accent = Mint,
-                onValueChange = { upload = it.filter { char -> char.isDigit() || char == '.' } },
-                onUnitChange = { uploadUnit = it }
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
-
-        if (error != null) {
-            Text(error.orEmpty(), color = Color(0xFFFF7B82), fontSize = 13.sp)
+        item {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                enabled = editingEnabled,
+                placeholder = { Text("Search installed apps", color = SecondaryText) },
+                shape = RoundedCornerShape(28.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+            )
         }
-
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (isDemoRunning) Color(0xFF182532) else Mint)
-                    .clickable {
-                        if (isDemoRunning) {
-                            isDemoRunning = false
-                            error = null
-                        } else {
-                            val downloadValue = download.toDoubleOrNull()
-                            val uploadValue = upload.toDoubleOrNull()
-                            if (downloadValue == null || uploadValue == null ||
-                                downloadValue <= 0 || uploadValue <= 0
-                            ) {
-                                error = "Maglagay ng speed na higit sa zero para sa parehong limit."
-                            } else {
-                                isDemoRunning = true
-                                error = null
-                            }
-                        }
-                    },
-                contentAlignment = Alignment.Center
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                Text("Selected Apps", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("${selectedPackages.size} selected", color = SecondaryText, fontSize = 12.sp)
+            }
+        }
+        if (filteredApps.isEmpty()) {
+            item {
                 Text(
-                    if (isDemoRunning) "STOP DEMO" else "START DEMO",
-                    color = if (isDemoRunning) Color.White else Background,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.5.sp
+                    if (apps.isEmpty()) "Walang nakitang installed apps." else "Walang katugmang app.",
+                    color = SecondaryText,
+                    modifier = Modifier.padding(12.dp),
                 )
             }
-            Text(
-                if (isDemoRunning) {
-                    "Demo active · Download $download $downloadUnit  /  Upload $upload $uploadUnit"
-                } else {
-                    "Shared limits for all apps · Demo mode"
-                },
-                color = Muted,
-                fontSize = 12.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
+        } else {
+            items(filteredApps, key = InstalledApp::packageName) { app ->
+                AppRow(
+                    app = app,
+                    selected = app.packageName in selectedPackages,
+                    enabled = editingEnabled,
+                    download = download,
+                    downloadUnit = downloadUnit,
+                    upload = upload,
+                    uploadUnit = uploadUnit,
+                    onSelectedChange = { selected ->
+                        val updated = selectedPackages.toMutableSet().apply {
+                            if (selected) add(app.packageName) else remove(app.packageName)
+                        }
+                        selectedPackages = updated
+                        preferences.writeSelectedPackages(updated)
+                        apps = apps.map {
+                            if (it.packageName == app.packageName) it.copy(isSelected = selected) else it
+                        }
+                    },
+                )
+            }
         }
-
-        PrototypeNotice()
-        Spacer(Modifier.height(6.dp))
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (error != null || runtime.stage == EngineStage.ERROR) {
+                    Text(
+                        error ?: runtime.message.orEmpty(),
+                        color = Color(0xFFFF7777),
+                        fontSize = 13.sp,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(58.dp)
+                        .clip(RoundedCornerShape(30.dp))
+                        .background(if (running) Color(0xFF383838) else Cyan)
+                        .clickable {
+                            if (running) {
+                                VpnServiceController.stop(context)
+                            } else {
+                                val permissionIntent = VpnService.prepare(context)
+                                if (permissionIntent == null) {
+                                    startVpn()
+                                } else {
+                                    vpnConsent.launch(permissionIntent)
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        when (runtime.stage) {
+                            EngineStage.STARTING -> "STARTING VPN"
+                            EngineStage.FORWARDING -> "STOP CONTROL"
+                            EngineStage.ERROR -> "RETRY CONTROL"
+                            EngineStage.STOPPED -> "START CONTROL"
+                        },
+                        color = if (running) Color.White else Color.Black,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp,
+                    )
+                }
+                Text(
+                    when (runtime.stage) {
+                        EngineStage.FORWARDING ->
+                            "VPN active · live rate shown above and in the ongoing notification"
+                        EngineStage.STARTING -> "Connecting the local VPN tunnel…"
+                        EngineStage.ERROR -> "VPN stopped. Check the message above and try again."
+                        EngineStage.STOPPED -> "Your phone will show Android's VPN key indicator."
+                    },
+                    color = SecondaryText,
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        item { Spacer(Modifier.height(8.dp)) }
     }
 }
 
 @Composable
-private fun Header() {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
+private fun Header(
+    running: Boolean,
+    uploadRate: Long,
+    downloadRate: Long,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
             modifier = Modifier
-                .size(42.dp)
+                .size(44.dp)
                 .clip(RoundedCornerShape(13.dp))
-                .background(Color(0xFF12242A)),
-            contentAlignment = Alignment.Center
+                .background(Color(0xFF12313A)),
+            contentAlignment = Alignment.Center,
         ) {
-            Text("M", color = Mint, fontSize = 22.sp, fontWeight = FontWeight.Black)
+            Text("M", color = Cyan, fontSize = 24.sp, fontWeight = FontWeight.Black)
         }
         Spacer(Modifier.width(12.dp))
-        Column {
-            Text("MONOLABS", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-            Text("NETWORK CONTROL", color = Muted, fontSize = 9.sp, letterSpacing = 1.7.sp)
+        Column(modifier = Modifier.weight(1f)) {
+            Text("MONOLABS", color = Cyan, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+            Text("Speed Limiter", color = SecondaryText, fontSize = 12.sp)
         }
-        Spacer(Modifier.weight(1f))
         Box(
             modifier = Modifier
                 .clip(CircleShape)
-                .background(Color(0xFF13231F))
-                .padding(horizontal = 11.dp, vertical = 7.dp)
+                .background(if (running) Color(0xFF15362C) else Color(0xFF303030))
+                .padding(horizontal = 11.dp, vertical = 8.dp),
         ) {
-            Text("PROTOTYPE", color = Mint, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+            Text(
+                if (running) "VPN ON" else "READY",
+                color = if (running) Color(0xFF51E0A2) else SecondaryText,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+            )
         }
+    }
+    Spacer(Modifier.height(14.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Card)
+            .border(1.dp, Color(0xFF3A3A3A), RoundedCornerShape(18.dp))
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        CurrentRate("DOWNLOAD", downloadRate, Cyan)
+        CurrentRate("UPLOAD", uploadRate, Color(0xFF59D6AA))
     }
 }
 
 @Composable
-private fun HeroPanel() {
+private fun CurrentRate(label: String, bytesPerSecond: Long, color: Color) {
+    Column {
+        Text(label, color = SecondaryText, fontSize = 9.sp, letterSpacing = 1.2.sp)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            if (VpnServiceController.runtime.value.stage == EngineStage.FORWARDING) {
+                formatBitsPerSecond(bytesPerSecond)
+            } else {
+                "— Mb/s"
+            },
+            color = color,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+@Composable
+private fun SpeedLimits(
+    download: String,
+    upload: String,
+    downloadUnit: String,
+    uploadUnit: String,
+    enabled: Boolean,
+    onDownloadChange: (String) -> Unit,
+    onUploadChange: (String) -> Unit,
+    onDownloadUnitChange: (String) -> Unit,
+    onUploadUnitChange: (String) -> Unit,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(Color(0xFF152633), Color(0xFF101923), Color(0xFF111827))
-                )
-            )
-            .border(1.dp, Color(0xFF273746), RoundedCornerShape(24.dp))
-            .padding(18.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(Color(0xFF2D2D2D))
+            .border(1.dp, Color(0xFF383838), RoundedCornerShape(22.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("DEVICE BANDWIDTH", color = Muted, fontSize = 10.sp, letterSpacing = 1.6.sp)
-                Spacer(Modifier.height(6.dp))
-                Text("Control your limits.", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(5.dp))
-                Text("One shared profile for this device", color = Muted, fontSize = 12.sp)
-            }
-            SpeedOrb()
-        }
-        Spacer(Modifier.height(16.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(7.dp).clip(CircleShape).background(Mint))
-            Spacer(Modifier.width(8.dp))
-            Text("READY TO CONFIGURE", color = Color(0xFFB7C7D5), fontSize = 10.sp, letterSpacing = 1.2.sp)
-        }
-    }
-}
-
-@Composable
-private fun SpeedOrb() {
-    Box(modifier = Modifier.size(112.dp), contentAlignment = Alignment.Center) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val stroke = 8.dp.toPx()
-            drawCircle(color = Color(0xFF263744), style = Stroke(width = stroke))
-            drawArc(
-                brush = Brush.sweepGradient(listOf(Mint, Blue, Mint)),
-                startAngle = 130f,
-                sweepAngle = 275f,
-                useCenter = false,
-                style = Stroke(width = stroke, cap = StrokeCap.Round)
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF1F3947), Color(0xFF101923)),
-                    center = Offset(size.width * 0.38f, size.height * 0.32f)
-                ),
-                radius = size.minDimension * 0.34f
-            )
-        }
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("LIVE", color = Mint, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-            Text("—", color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Light)
-            Text("Mb/s", color = Muted, fontSize = 9.sp)
-        }
+        Text("PER-APP SPEED LIMIT", color = SecondaryText, fontSize = 10.sp, letterSpacing = 1.5.sp)
+        SpeedInput(
+            label = "Download",
+            value = download,
+            unit = downloadUnit,
+            direction = "↓",
+            accent = Cyan,
+            enabled = enabled,
+            onValueChange = onDownloadChange,
+            onUnitChange = onDownloadUnitChange,
+        )
+        SpeedInput(
+            label = "Upload",
+            value = upload,
+            unit = uploadUnit,
+            direction = "↑",
+            accent = Color(0xFF59D6AA),
+            enabled = enabled,
+            onValueChange = onUploadChange,
+            onUnitChange = onUploadUnitChange,
+        )
     }
 }
 
 @Composable
 private fun SpeedInput(
-    title: String,
-    subtitle: String,
+    label: String,
     value: String,
     unit: String,
+    direction: String,
     accent: Color,
+    enabled: Boolean,
     onValueChange: (String) -> Unit,
-    onUnitChange: (String) -> Unit
+    onUnitChange: (String) -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(Panel)
-            .border(1.dp, Color(0xFF202D39), RoundedCornerShape(18.dp))
-            .padding(15.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .clip(RoundedCornerShape(15.dp))
+            .background(Field)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(accent.copy(alpha = 0.12f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(if (title.startsWith("Download")) "↓" else "↑", color = accent, fontSize = 21.sp, fontWeight = FontWeight.Medium)
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(3.dp))
-            Text(subtitle, color = Muted, fontSize = 10.sp)
-        }
-        BasicTextField(
+        Text(direction, color = accent, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.width(8.dp))
+        OutlinedTextField(
             value = value,
-            onValueChange = onValueChange,
+            onValueChange = { text ->
+                onValueChange(text.filter { it.isDigit() || it == '.' })
+            },
+            modifier = Modifier.weight(1f),
+            enabled = enabled,
+            label = { Text(label) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                color = Color.White,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = TextAlign.End
-            ),
-            modifier = Modifier.width(54.dp),
-            decorationBox = { innerTextField ->
-                Box(contentAlignment = Alignment.CenterEnd) {
-                    if (value.isEmpty()) Text("0", color = Muted, fontSize = 14.sp)
-                    innerTextField()
-                }
-            }
+            shape = RoundedCornerShape(12.dp),
         )
         Spacer(Modifier.width(8.dp))
-        UnitSelector(unit = unit, onUnitChange = onUnitChange)
+        UnitSelector(unit, enabled, onUnitChange)
     }
 }
 
 @Composable
-private fun UnitSelector(unit: String, onUnitChange: (String) -> Unit) {
+private fun UnitSelector(
+    unit: String,
+    enabled: Boolean,
+    onUnitChange: (String) -> Unit,
+) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(9.dp))
-                .background(Color(0xFF1B2935))
-                .clickable { expanded = true }
-                .padding(horizontal = 9.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (enabled) Color(0xFF1D2729) else Color(0xFF333333))
+                .clickable(enabled = enabled) { expanded = true }
+                .padding(horizontal = 10.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(unit, color = Color(0xFFDCE6EF), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.width(5.dp))
-            Text("⌄", color = Muted, fontSize = 12.sp)
+            Text(unit, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.width(6.dp))
+            Text("⌄", color = SecondaryText, fontSize = 12.sp)
         }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier.background(Color(0xFF17232E))
-        ) {
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             listOf("Mb/s", "Kb/s").forEach { option ->
                 DropdownMenuItem(
-                    text = { Text(option, color = Color.White) },
+                    text = { Text(option) },
                     onClick = {
                         onUnitChange(option)
                         expanded = false
-                    }
+                    },
                 )
             }
         }
@@ -362,35 +526,81 @@ private fun UnitSelector(unit: String, onUnitChange: (String) -> Unit) {
 }
 
 @Composable
-private fun PrototypeNotice() {
+private fun AppRow(
+    app: InstalledApp,
+    selected: Boolean,
+    enabled: Boolean,
+    download: String,
+    downloadUnit: String,
+    upload: String,
+    uploadUnit: String,
+    onSelectedChange: (Boolean) -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF191D22))
-            .border(1.dp, Color(0xFF38342A), RoundedCornerShape(14.dp))
-            .padding(13.dp),
-        verticalAlignment = Alignment.Top
+            .clip(RoundedCornerShape(17.dp))
+            .background(Card)
+            .clickable(enabled = enabled) { onSelectedChange(!selected) }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .size(20.dp)
-                .clip(CircleShape)
-                .background(Color(0xFF3B3320)),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("i", color = Color(0xFFFFCF70), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        if (app.icon != null) {
+            Image(
+                bitmap = app.icon.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(10.dp)),
+                contentScale = ContentScale.Crop,
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF344A52)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(app.label.take(1).uppercase(), color = Cyan, fontWeight = FontWeight.Bold)
+            }
         }
-        Spacer(Modifier.width(10.dp))
-        Column {
-            Text("Prototype only", color = Color(0xFFFFCF70), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(3.dp))
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
             Text(
-                "Start is a visual demo. Android requires a real VPN/tunnel to shape network traffic; this app does not change your connection speed.",
-                color = Color(0xFFA8A49A),
-                fontSize = 11.sp,
-                lineHeight = 16.sp
+                app.label,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Text(
+                if (selected) {
+                    "↓ $download $downloadUnit  ↑ $upload $uploadUnit per app"
+                } else {
+                    "Not limited"
+                },
+                color = if (selected) Cyan else SecondaryText,
+                fontSize = 10.sp,
+                maxLines = 1,
             )
         }
+        Switch(
+            checked = selected,
+            onCheckedChange = onSelectedChange,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = Cyan),
+        )
+    }
+}
+
+private fun formatBitsPerSecond(bytesPerSecond: Long): String {
+    val bitsPerSecond = bytesPerSecond.coerceAtLeast(0L) * 8.0
+    return when {
+        bitsPerSecond >= 1_000_000.0 ->
+            String.format(Locale.US, "%.2f Mb/s", bitsPerSecond / 1_000_000.0)
+        bitsPerSecond >= 1_000.0 ->
+            String.format(Locale.US, "%.0f Kb/s", bitsPerSecond / 1_000.0)
+        else -> String.format(Locale.US, "%.0f b/s", bitsPerSecond)
     }
 }

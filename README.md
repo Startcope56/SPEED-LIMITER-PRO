@@ -1,11 +1,21 @@
 # MONOLABS
 
-An original Android prototype for configuring shared download and upload speed limits. The interface includes `Mb/s` and `Kb/s` selectors and a demo start/stop state.
+MONOLABS is an Android per-app network speed limiter. It routes selected apps through an
+on-device `VpnService` forwarding engine, applies independent download/upload bandwidth buckets
+per selected app, and reports live traffic rates in the ongoing VPN notification. The current
+forwarding kernel supports IPv4 only; IPv6 traffic is routed into the VPN and blocked to prevent it
+from bypassing the configured limits.
 
-## Important limitation
-
-This prototype does not change network traffic. Android does not expose a general API for an app to cap another app's or the device's connection speed. A working limiter needs a properly implemented VPN/tunnel and its packet-forwarding and traffic-shaping components. The Start button is explicitly a visual demo and does not request VPN permissions.
+The Android VPN consent screen is shown before traffic is routed. Android displays its VPN key
+indicator automatically; apps cannot write custom text into the system status bar.
 
 ## Build
 
-Open this project in Android Studio and build the `app` debug variant. It targets Android 15 (API 35) and supports Android 8.0 (API 26) and later.
+Open the project in Android Studio and build the `app` debug variant, or download the debug APK
+from the GitHub Actions artifact. The app targets Android 16 (API 36) and requires Android 10
+(API 29) or later.
+
+## License
+
+The app and its adapted local VPN forwarding engine are licensed under GPL-3.0. See `LICENSE` and
+`THIRD_PARTY_NOTICES.md`.
