@@ -28,3 +28,4 @@ internal fun summarizeAppTraffic(
         }
         .filter { it.totalBytes > 0L }
         .sortedByDescending(AppTrafficUsage::totalBytes)
+        .toList()
