@@ -86,6 +86,7 @@ private val Card = Color(0xFF252525)
 private val Field = Color(0xFF303030)
 private val Cyan = Color(0xFF00C4D8)
 private val SecondaryText = Color(0xFFAAAAAA)
+private const val APP_LIST_PREVIEW_COUNT = 5
 
 private enum class MonoLabsPage {
     HOME,
@@ -136,6 +137,7 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
         mutableStateOf(preferences.readSelectedPackages().toSet())
     }
     var query by remember { mutableStateOf("") }
+    var showAllApps by remember { mutableStateOf(false) }
     val limitPreferences = remember {
         context.getSharedPreferences("monolabs_limits", android.content.Context.MODE_PRIVATE)
     }
@@ -393,6 +395,7 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
             it.label.contains(query.trim(), ignoreCase = true)
         }
     }
+    val visibleApps = if (showAllApps) filteredApps else filteredApps.take(APP_LIST_PREVIEW_COUNT)
     val speedEditingEnabled = runtime.stage != EngineStage.STARTING
 
     LazyColumn(
@@ -497,7 +500,7 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
                     )
                 }
             } else {
-                items(filteredApps, key = InstalledApp::packageName) { app ->
+                items(visibleApps, key = InstalledApp::packageName) { app ->
                     AppRow(
                         app = app,
                         selected = app.packageName in selectedPackages,
@@ -517,6 +520,28 @@ private fun MonoLabsScreen(activity: ComponentActivity) {
                             }
                         },
                     )
+                }
+                if (filteredApps.size > APP_LIST_PREVIEW_COUNT) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(Card)
+                                .clickable(enabled = !running) {
+                                    showAllApps = !showAllApps
+                                }
+                                .padding(vertical = 14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                if (showAllApps) "Show fewer apps" else "Show all apps",
+                                color = Cyan,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
                 }
             }
             item {
